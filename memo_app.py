@@ -1,7 +1,12 @@
 import sys
 import json
 import os
+import math
+import tempfile
+from uuid import uuid4
 from datetime import datetime, timedelta
+from recurrence import latest_occurrence, next_occurrence, task_for_occurrence
+from recurrence_dialog import ScheduleDialog, ScheduleTable
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QComboBox, QDateTimeEdit, QPushButton, QListWidget,
@@ -9,7 +14,7 @@ from PyQt5.QtWidgets import (
     QSystemTrayIcon, QMenu, QAction, QSplitter, QHeaderView, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QColorDialog, QSizeGrip, QSizePolicy
 )
-from PyQt5.QtCore import Qt, QTimer, QEvent, QObject, QPoint
+from PyQt5.QtCore import Qt, QTimer, QEvent, QObject, QPoint, pyqtSignal
 from PyQt5.QtGui import QPainter, QColor, QPen, QIcon, QPixmap
 
 # 获取资源路径（兼容开发环境和PyInstaller打包环境）
@@ -29,6 +34,51 @@ TASK_STATUS_CANCELLED = 'cancelled'
 SORT_ORDER_NONE = 0
 SORT_ORDER_ASC = 1
 SORT_ORDER_DESC = 2
+
+def button_stylesheet(theme):
+    if theme == 'dark':
+        normal, hover, pressed = '#dedede', '#f2f2f2', '#bdbdbd'
+        text, focus = '#202020', '#575757'
+        disabled, disabled_text = '#aaaaaa', '#454545'
+    else:
+        normal, hover, pressed = '#666666', '#555555', '#454545'
+        text, focus = '#ffffff', '#ffffff'
+        disabled, disabled_text = '#d6d6d6', '#555555'
+
+    return f'''
+        QPushButton {{
+            background-color: {normal};
+            color: {text};
+            border: 2px solid transparent;
+            border-radius: 6px;
+            padding: 6px 14px;
+            font-size: 14px;
+            font-weight: 500;
+        }}
+        QPushButton:hover {{ background-color: {hover}; }}
+        QPushButton:checked, QPushButton:pressed {{ background-color: {pressed}; }}
+        QPushButton:focus {{ border-color: {focus}; }}
+        QPushButton:disabled {{ background-color: {disabled}; color: {disabled_text}; }}
+        QWidget#taskActions {{ background-color: transparent; }}
+        QWidget#taskActions QPushButton {{ padding: 0 4px; }}
+        QPushButton#reminderComplete {{
+            background-color: #4CAF50;
+            color: #ffffff;
+            padding: 0;
+            border-radius: 15px;
+            font-size: 18px;
+            font-weight: bold;
+        }}
+        QPushButton#reminderComplete:hover {{ background-color: #45a049; }}
+        QPushButton#reminderComplete:pressed {{ background-color: #357a38; }}
+        QPushButton#reminderComplete:focus {{ border-color: #18521c; }}
+    '''
+
+
+def task_deadline(task):
+    if task['mode'] == 'countdown':
+        return task['created_at'] + timedelta(seconds=task['deadline'])
+    return task['deadline']
 
 class PriorityColorDialog(QDialog):
     def __init__(self, parent=None, priority_colors=None, max_priority=5):
@@ -277,20 +327,6 @@ class SettingsDialog(QDialog):
                 QLabel {
                     color: #ffffff;
                 }
-                QPushButton {
-                    background-color: #2196F3;
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    padding: 8px 16px;
-                    font-weight: 500;
-                }
-                QPushButton:hover {
-                    background-color: #1976D2;
-                }
-                QPushButton:pressed {
-                    background-color: #1565C0;
-                }
                 QComboBox {
                     background-color: #3c3c3c;
                     color: #ffffff;
@@ -320,20 +356,6 @@ class SettingsDialog(QDialog):
                     subcontrol-origin: margin;
                     left: 10px;
                     padding: 0 5px;
-                }
-                QPushButton {
-                    background-color: #2196F3;
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    padding: 8px 16px;
-                    font-weight: 500;
-                }
-                QPushButton:hover {
-                    background-color: #1976D2;
-                }
-                QPushButton:pressed {
-                    background-color: #1565C0;
                 }
             ''')
     
@@ -412,19 +434,7 @@ class ReminderWindow(QWidget):
         
         self.complete_button = QPushButton('✓')
         self.complete_button.setFixedSize(30, 30)
-        self.complete_button.setStyleSheet('''
-            QPushButton {
-                background-color: #4CAF50;
-                color: white;
-                border: none;
-                border-radius: 15px;
-                font-size: 18px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #45a049;
-            }
-        ''')
+        self.complete_button.setObjectName('reminderComplete')
         self.complete_button.clicked.connect(self.complete_task)
         
         content_layout.addWidget(self.task_label, 1)
@@ -481,7 +491,8 @@ class ReminderWindow(QWidget):
             'text': priority_color.get('text', default_color['text'])
         }
         
-        self.setStyleSheet(f'''
+        theme = self.parent_window.settings.get('theme', 'light')
+        self.setStyleSheet(button_stylesheet(theme) + f'''
             QLabel {{
                 font-family: Microsoft YaHei;
                 color: {self.priority_color['text']};
@@ -752,21 +763,7 @@ class ReminderWindow(QWidget):
             reminder.update()
     
     def update_countdown(self):
-        now = datetime.now()
-        remaining_time = 0
-        
-        if isinstance(self.deadline, datetime):
-            delta = self.deadline - now
-            if delta.total_seconds() <= 0:
-                remaining_time = 0
-            else:
-                remaining_time = delta.total_seconds()
-        else:
-            self.deadline -= 1
-            if self.deadline <= 0:
-                remaining_time = 0
-            else:
-                remaining_time = self.deadline
+        remaining_time = math.ceil((self.deadline - datetime.now()).total_seconds())
         
         # 只使用文本格式倒计时
         if remaining_time <= 0:
@@ -791,6 +788,8 @@ class ReminderWindow(QWidget):
         self.close()
 
 class MemoApp(QMainWindow):
+    schedules_changed = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('备忘录')
@@ -799,6 +798,7 @@ class MemoApp(QMainWindow):
         
         self.settings = self.load_settings()
         self.tasks = []
+        self.schedules = []
         self.reminders = {}
         self.current_category = TASK_STATUS_IN_PROGRESS
         self.sort_by = None
@@ -837,6 +837,9 @@ class MemoApp(QMainWindow):
         self.title_layout.addWidget(self.sort_priority_button)
         self.title_layout.addWidget(self.sort_deadline_button)
         self.title_layout.addStretch()
+        self.schedule_button = QPushButton('周期任务')
+        self.schedule_button.clicked.connect(lambda: self.open_schedules())
+        self.title_layout.addWidget(self.schedule_button)
         self.settings_button = QPushButton('设置')
         self.settings_button.clicked.connect(self.open_settings)
         self.title_layout.addWidget(self.settings_button)
@@ -907,7 +910,24 @@ class MemoApp(QMainWindow):
         
         self.right_layout.addLayout(self.title_layout)
         self.right_layout.addLayout(self.input_layout)
-        self.right_layout.addWidget(self.task_table)
+        self.right_layout.addWidget(self.task_table, 1)
+
+        self.schedule_panel = QGroupBox('周期任务')
+        self.schedule_panel.setObjectName('schedulePanel')
+        schedule_layout = QVBoxLayout(self.schedule_panel)
+        self.schedule_table = ScheduleTable(with_actions=True)
+        self.schedule_table.verticalHeader().setMinimumSectionSize(
+            self.task_table.verticalHeader().defaultSectionSize())
+        self.schedule_table.setObjectName('mainScheduleTable')
+        self.schedule_table.setStyleSheet('QTableWidget#mainScheduleTable::item { padding: 3px; }')
+        self.schedule_table.setToolTip('双击查看或管理周期任务')
+        self.schedule_table.itemDoubleClicked.connect(
+            lambda item: self.open_schedules(self.schedule_table.selected_id()))
+        self.schedule_table.occurrence_action_requested.connect(self.finish_schedule_occurrence)
+        self.schedule_table.horizontalScrollBar().rangeChanged.connect(self.update_schedule_table_height)
+        schedule_layout.addWidget(self.schedule_table)
+        self.right_layout.addWidget(self.schedule_panel)
+        self.schedules_changed.connect(self.refresh_schedule_panel)
         
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.addWidget(self.category_list)
@@ -934,7 +954,12 @@ class MemoApp(QMainWindow):
         self.tray_icon.activated.connect(self.tray_icon_activated)
         
         self.load_tasks()
+        self.refresh_schedule_panel()
         self.show_active_reminders()
+        self.start_due_schedules()
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.timeout.connect(self.start_due_schedules)
+        self.schedule_timer.start(1000)
     
     def get_data_path(self, filename):
         """获取数据文件的完整路径"""
@@ -968,9 +993,7 @@ class MemoApp(QMainWindow):
             import winreg
             # 获取程序路径
             if hasattr(sys, '_MEIPASS'):
-                # PyInstaller打包后的路径
-                exe_path = os.path.join(sys._MEIPASS, 'memo_app.exe')
-                exe_path = f'"{exe_path}"'
+                exe_path = f'"{sys.executable}"'
             else:
                 # 开发环境 - 使用当前脚本路径
                 script_path = os.path.abspath(sys.argv[0])
@@ -1021,21 +1044,6 @@ class MemoApp(QMainWindow):
                     font-family: Microsoft YaHei;
                     background-color: #2b2b2b;
                     color: #ffffff;
-                }
-                QPushButton {
-                    background-color: #2196F3;
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    padding: 8px 16px;
-                    font-size: 14px;
-                    font-weight: 500;
-                }
-                QPushButton:hover {
-                    background-color: #1976D2;
-                }
-                QPushButton:pressed {
-                    background-color: #1565C0;
                 }
                 QLineEdit {
                     border: 1px solid #555;
@@ -1115,7 +1123,16 @@ class MemoApp(QMainWindow):
                     color: #ffffff;
                     border: 1px solid #555;
                 }
-            ''')
+                QGroupBox#schedulePanel {
+                    margin-top: 1.2em;
+                }
+                QGroupBox#schedulePanel::title {
+                    subcontrol-origin: margin;
+                    subcontrol-position: top left;
+                    left: 8px;
+                    padding: 0 4px;
+                }
+            ''' + button_stylesheet(theme))
         else:
             # 亮色主题
             self.setStyleSheet('''
@@ -1124,21 +1141,6 @@ class MemoApp(QMainWindow):
                 }
                 QWidget {
                     font-family: Microsoft YaHei;
-                }
-                QPushButton {
-                    background-color: #2196F3;
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    padding: 8px 16px;
-                    font-weight: 500;
-                    font-size: 14px;
-                }
-                QPushButton:hover {
-                    background-color: #1976D2;
-                }
-                QPushButton:pressed {
-                    background-color: #1565C0;
                 }
                 QLineEdit {
                     border: 1px solid #ddd;
@@ -1201,13 +1203,17 @@ class MemoApp(QMainWindow):
                     outline: none;
                     border: none;
                 }
-            ''')
+            ''' + button_stylesheet(theme))
     
     def load_tasks(self):
+        self.task_load_error = None
         try:
             tasks_path = self.get_data_path('tasks.json')
             with open(tasks_path, 'r', encoding='utf-8') as f:
-                tasks = json.load(f)
+                data = json.load(f)
+                # 旧版文件直接保存任务数组。
+                tasks = data if isinstance(data, list) else data['tasks']
+                schedules = [] if isinstance(data, list) else data['schedules']
                 for task in tasks:
                     if 'deadline' in task:
                         if task.get('mode') == 'datetime' and isinstance(task['deadline'], str):
@@ -1224,26 +1230,128 @@ class MemoApp(QMainWindow):
                             task['created_at'] = datetime.now()
                     if 'status' not in task:
                         task['status'] = TASK_STATUS_IN_PROGRESS
-                    self.tasks.append(task)
+                self.tasks = tasks
+                self.schedules = schedules
                 self.update_task_table()
+        except FileNotFoundError:
+            pass
         except Exception as e:
-            print(f"加载任务失败: {e}")
+            self.task_load_error = f'无法读取任务文件：{e}'
+            self.statusBar().showMessage(self.task_load_error)
     
     def save_tasks(self):
+        return self.save_task_state(self.tasks, self.schedules)
+
+    def save_task_state(self, tasks, schedules):
+        if self.task_load_error:
+            self.statusBar().showMessage(self.task_load_error)
+            return False
+        tasks_path = self.get_data_path('tasks.json')
+        temp_path = None
         try:
-            tasks_path = self.get_data_path('tasks.json')
-            tasks_to_save = []
-            for task in self.tasks:
-                task_copy = task.copy()
-                if isinstance(task_copy['created_at'], datetime):
-                    task_copy['created_at'] = task_copy['created_at'].isoformat()
-                if task_copy.get('mode') == 'datetime' and isinstance(task_copy['deadline'], datetime):
-                    task_copy['deadline'] = task_copy['deadline'].isoformat()
-                tasks_to_save.append(task_copy)
-            with open(tasks_path, 'w', encoding='utf-8') as f:
-                json.dump(tasks_to_save, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"保存任务失败: {e}")
+            # 同一次写入记录任务与下次开启时间，避免重启后重复生成。
+            data = {'tasks': tasks, 'schedules': schedules} if schedules else tasks
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False,
+                                             dir=os.path.dirname(tasks_path)) as f:
+                temp_path = f.name
+                json.dump(data, f, default=datetime.isoformat, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, tasks_path)
+            return True
+        except (OSError, TypeError, ValueError) as e:
+            self.statusBar().showMessage(f'任务保存失败：{e}', 10000)
+            return False
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def refresh_schedule_panel(self):
+        self.schedule_table.set_schedules(self.schedules)
+        self.schedule_panel.setVisible(bool(self.schedules) and self.current_category == TASK_STATUS_IN_PROGRESS)
+        self.update_schedule_table_height()
+
+    def update_schedule_table_height(self):
+        # 最多显示三行，其余任务可滚动查看，为正在进行的任务保留空间。
+        rows = min(3, self.schedule_table.rowCount())
+        height = (self.schedule_table.horizontalHeader().sizeHint().height()
+                  + sum(self.schedule_table.rowHeight(row) for row in range(rows))
+                  + 2 * self.schedule_table.frameWidth())
+        scrollbar = self.schedule_table.horizontalScrollBar()
+        if scrollbar.maximum() > 0:
+            height += scrollbar.sizeHint().height()
+        self.schedule_table.setFixedHeight(height)
+
+    def open_schedules(self, selected_id=None):
+        ScheduleDialog(self, selected_id).exec_()
+
+    def put_schedule(self, rule):
+        now = datetime.now()
+        self.start_due_schedules(now)
+        rule = dict(rule, next_run=next_occurrence(rule, now).isoformat())
+        schedules = self.schedules.copy()
+        for index, existing in enumerate(schedules):
+            if existing['id'] == rule['id']:
+                same_day = rule['frequency'] == 'daily' or existing.get('day') == rule.get('day')
+                if same_day and existing['frequency'] == rule['frequency'] and existing['time'] == rule['time']:
+                    rule['next_run'] = existing['next_run']
+                schedules[index] = rule
+                return self.replace_schedules(schedules)
+        schedules.append(rule)
+        if not self.replace_schedules(schedules):
+            return False
+        self.category_list.setCurrentRow(0)
+        return True
+
+    def remove_schedule(self, rule_id):
+        return self.replace_schedules([rule for rule in self.schedules if rule['id'] != rule_id])
+
+    def replace_schedules(self, schedules):
+        if not self.save_task_state(self.tasks, schedules):
+            return False
+        self.schedules = schedules
+        self.schedules_changed.emit()
+        return True
+
+    def finish_schedule_occurrence(self, rule_id, expected_run_iso, status):
+        if status not in (TASK_STATUS_COMPLETED, TASK_STATUS_CANCELLED):
+            return False
+        for index, rule in enumerate(self.schedules):
+            # 只处理按钮对应的那一次，避免刷新后把操作应用到下一期。
+            if rule['id'] == rule_id and rule['next_run'] == expected_run_iso:
+                start = datetime.fromisoformat(expected_run_iso)
+                task = task_for_occurrence(rule, start)
+                task['status'] = status
+                schedules = self.schedules.copy()
+                schedules[index] = dict(rule, next_run=next_occurrence(rule, start).isoformat())
+                return self.save_occurrences([task], schedules)
+        return False
+
+    def start_due_schedules(self, now=None):
+        now = now or datetime.now()
+        new_tasks = []
+        schedules = []
+        for rule in self.schedules:
+            if datetime.fromisoformat(rule['next_run']) <= now:
+                start = latest_occurrence(rule, now)
+                new_tasks.append(task_for_occurrence(rule, start))
+                rule = dict(rule, next_run=next_occurrence(rule, now).isoformat())
+            schedules.append(rule)
+        if new_tasks:
+            self.save_occurrences(new_tasks, schedules)
+
+    def save_occurrences(self, new_tasks, schedules):
+        tasks = self.tasks + new_tasks
+        if not self.save_task_state(tasks, schedules):
+            return False
+        self.tasks = tasks
+        self.schedules = schedules
+        self.update_task_table()
+        for task in new_tasks:
+            if task['status'] == TASK_STATUS_IN_PROGRESS:
+                self.create_reminder(task)
+        self.schedules_changed.emit()
+        return True
     
     def update_priority_options(self):
         self.priority_combo.clear()
@@ -1299,6 +1407,7 @@ class MemoApp(QMainWindow):
             self.current_category = TASK_STATUS_COMPLETED
         else:
             self.current_category = TASK_STATUS_CANCELLED
+        self.schedule_panel.setVisible(bool(self.schedules) and self.current_category == TASK_STATUS_IN_PROGRESS)
         self.update_task_table()
     
     def sort_tasks(self, sort_by):
@@ -1372,7 +1481,7 @@ class MemoApp(QMainWindow):
             elif self.sort_by == 'deadline':
                 # 处理不同类型的截止时间比较
                 filtered_tasks.sort(key=lambda x: (
-                    (x['deadline'] if isinstance(x['deadline'], datetime) else datetime.now() + timedelta(seconds=x['deadline'])),
+                    task_deadline(x),
                     x['created_at']
                 ), reverse=reverse)
         
@@ -1404,7 +1513,7 @@ class MemoApp(QMainWindow):
             else:
                 deadline_text = task['deadline'].strftime('%Y-%m-%d %H:%M')
             deadline_item = QTableWidgetItem(deadline_text)
-            deadline_item.setToolTip(deadline_text)
+            deadline_item.setToolTip(task_deadline(task).strftime('%Y-%m-%d %H:%M:%S'))
             # 设置文字大小
             font = deadline_item.font()
             font.setPointSize(13)
@@ -1412,7 +1521,7 @@ class MemoApp(QMainWindow):
             self.task_table.setItem(row, 2, deadline_item)
             
             button_widget = QWidget()
-            button_widget.setStyleSheet('background-color: transparent;')
+            button_widget.setObjectName('taskActions')
             button_layout = QHBoxLayout(button_widget)
             button_layout.setContentsMargins(0, 0, 0, 0)
             button_layout.setSpacing(5)
@@ -1420,42 +1529,10 @@ class MemoApp(QMainWindow):
             if self.current_category == TASK_STATUS_IN_PROGRESS:
                 complete_button = QPushButton('完成')
                 complete_button.setFixedSize(80, 32)
-                complete_button.setStyleSheet('''
-                    QPushButton {
-                        background-color: #228B22;
-                        color: black;
-                        border: none;
-                        border-radius: 6px;
-                        font-size: 14px;
-                        font-weight: 500;
-                    }
-                    QPushButton:hover {
-                        background-color: #1B6B1B;
-                    }
-                    QPushButton:pressed {
-                        background-color: #145214;
-                    }
-                ''')
                 complete_button.clicked.connect(lambda _, t=task: self.complete_task(t['id']))
 
                 cancel_button = QPushButton('取消')
                 cancel_button.setFixedSize(80, 32)
-                cancel_button.setStyleSheet('''
-                    QPushButton {
-                        background-color: #FF0000;
-                        color: black;
-                        border: none;
-                        border-radius: 6px;
-                        font-size: 14px;
-                        font-weight: 500;
-                    }
-                    QPushButton:hover {
-                        background-color: #CC0000;
-                    }
-                    QPushButton:pressed {
-                        background-color: #990000;
-                    }
-                ''')
                 cancel_button.clicked.connect(lambda _, t=task: self.cancel_task(t['id']))
 
                 button_layout.addWidget(complete_button)
@@ -1464,42 +1541,10 @@ class MemoApp(QMainWindow):
                 # 已完成和已取消界面的按钮
                 restore_button = QPushButton('恢复')
                 restore_button.setFixedSize(80, 32)
-                restore_button.setStyleSheet('''
-                    QPushButton {
-                        background-color: #2196F3;
-                        color: white;
-                        border: none;
-                        border-radius: 6px;
-                        font-size: 14px;
-                        font-weight: 500;
-                    }
-                    QPushButton:hover {
-                        background-color: #1976D2;
-                    }
-                    QPushButton:pressed {
-                        background-color: #1565C0;
-                    }
-                ''')
                 restore_button.clicked.connect(lambda _, t=task: self.restore_task(t['id']))
 
                 delete_button = QPushButton('删除')
                 delete_button.setFixedSize(80, 32)
-                delete_button.setStyleSheet('''
-                    QPushButton {
-                        background-color: #757575;
-                        color: white;
-                        border: none;
-                        border-radius: 6px;
-                        font-size: 14px;
-                        font-weight: 500;
-                    }
-                    QPushButton:hover {
-                        background-color: #616161;
-                    }
-                    QPushButton:pressed {
-                        background-color: #424242;
-                    }
-                ''')
                 delete_button.clicked.connect(lambda _, t=task: self.delete_task(t['id']))
                 
                 button_layout.addWidget(restore_button)
@@ -1514,38 +1559,21 @@ class MemoApp(QMainWindow):
         
         priority = self.priority_combo.currentIndex() + 1
         
-        # 生成唯一ID
-        import time
-        import random
-        task_id = int(time.time() * 1000) + random.randint(0, 999)
-        
-        if self.deadline_mode.currentIndex() == 0:
-            deadline = self.deadline_input.dateTime().toPyDateTime()
-            task = {
-                'id': task_id,
-                'text': task_text,
-                'priority': priority,
-                'deadline': deadline,
-                'created_at': datetime.now(),
-                'mode': 'datetime',
-                'status': TASK_STATUS_IN_PROGRESS
-            }
-        else:
-            countdown_seconds = self.countdown_input.value()
-            deadline = countdown_seconds
-            task = {
-                'id': task_id,
-                'text': task_text,
-                'priority': priority,
-                'deadline': deadline,
-                'created_at': datetime.now(),
-                'mode': 'countdown',
-                'status': TASK_STATUS_IN_PROGRESS
-            }
-        
-        self.tasks.append(task)
+        use_datetime = self.deadline_mode.currentIndex() == 0
+        task = {
+            'id': uuid4().hex,
+            'text': task_text,
+            'priority': priority,
+            'deadline': self.deadline_input.dateTime().toPyDateTime() if use_datetime else self.countdown_input.value(),
+            'created_at': datetime.now(),
+            'mode': 'datetime' if use_datetime else 'countdown',
+            'status': TASK_STATUS_IN_PROGRESS,
+        }
+        tasks = self.tasks + [task]
+        if not self.save_task_state(tasks, self.schedules):
+            return
+        self.tasks = tasks
         self.update_task_table()
-        self.save_tasks()
         
         self.task_input.clear()
         if self.deadline_mode.currentIndex() == 0:
@@ -1556,7 +1584,7 @@ class MemoApp(QMainWindow):
         self.create_reminder(task)
     
     def create_reminder(self, task):
-        reminder = ReminderWindow(task['id'], task['text'], task['priority'], task['deadline'], self)
+        reminder = ReminderWindow(task['id'], task['text'], task['priority'], task_deadline(task), self)
         reminder.show()
         self.reminders[task['id']] = reminder
     
@@ -1656,7 +1684,7 @@ class MemoApp(QMainWindow):
             for task in self.tasks:
                 if task['id'] == task_id and task['status'] == TASK_STATUS_IN_PROGRESS:
                     # 创建新的提醒框，使用新的倒计时格式和颜色设置
-                    new_reminder = ReminderWindow(task['id'], task['text'], task['priority'], task['deadline'], self)
+                    new_reminder = ReminderWindow(task['id'], task['text'], task['priority'], task_deadline(task), self)
                     # 恢复旧提醒框的位置
                     new_reminder.move(old_pos)
                     new_reminder.show()
